@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<!--
+  Switchback — a one-tap orbit game.
+  Copyright (c) 2026 AnbuTech. All rights reserved.
+  https://www.anbu-tech.com
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Switchback</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,800&family=IBM+Plex+Mono:wght@400;600&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --field:#1F3AC4;
+    --deep:#152C96;
+    --ink:#0B1440;
+    --chalk:#F2EFE4;
+    --signal:#FF4D8D;
+    --solar:#FFC93C;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{height:100%}
+  body{
+    background:var(--field);
+    color:var(--chalk);
+    font-family:"IBM Plex Mono",ui-monospace,monospace;
+    overflow:hidden;
+    touch-action:none;
+    overscroll-behavior:none;
+    -webkit-user-select:none;user-select:none;
+    -webkit-tap-highlight-color:transparent;
+  }
+  #stage{position:fixed;inset:0;outline:none}
+  #stage:focus-visible{box-shadow:inset 0 0 0 3px var(--solar)}
+  canvas{display:block;width:100%;height:100%}
+
+  .hud{
+    position:absolute;top:0;left:0;right:0;
+    padding:calc(env(safe-area-inset-top) + 16px) 18px 0;
+    display:flex;justify-content:space-between;align-items:baseline;
+    font-size:11px;letter-spacing:.22em;text-transform:uppercase;
+    opacity:.72;pointer-events:none;
+  }
+  .hud b{font-weight:600;color:var(--solar);letter-spacing:.12em}
+
+  .card{
+    position:absolute;inset:auto 0 0;
+    padding:0 24px calc(env(safe-area-inset-bottom) + 34px);
+    text-align:center;pointer-events:none;
+  }
+  .card h1{
+    font-family:"Bricolage Grotesque",system-ui,sans-serif;
+    font-weight:800;font-size:clamp(38px,13vw,72px);
+    line-height:.92;letter-spacing:-.03em;margin-bottom:10px;
+  }
+  .card h1 span{color:var(--signal)}
+  .card p{font-size:12.5px;letter-spacing:.12em;text-transform:uppercase;opacity:.8;line-height:1.9}
+  .card p.hint{opacity:.55;letter-spacing:.2em;font-size:10.5px;margin-top:14px}
+  .rule{width:44px;height:2px;background:var(--solar);margin:0 auto 18px}
+  .hidden{display:none}
+  .pulse{animation:pulse 1.6s ease-in-out infinite}
+  @keyframes pulse{0%,100%{opacity:.55}50%{opacity:1}}
+  @media (prefers-reduced-motion:reduce){.pulse{animation:none;opacity:.8}}
+  .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+</style>
+</head>
+<body>
+<div id="stage" tabindex="0" role="application" aria-label="Switchback, a one-tap orbit game. Press space or tap to switch rings.">
+  <canvas id="c"></canvas>
+
+  <div class="hud">
+    <span>Switchback</span>
+    <span>Best <b id="best">0</b></span>
+  </div>
+
+  <div class="card" id="cardReady">
+    <div class="rule"></div>
+    <h1>Switch<span>back</span></h1>
+    <p>Tap to jump rings. Dodge the bars.<br>Grab the gold.</p>
+    <p class="hint pulse">Tap anywhere to launch</p>
+  </div>
+
+  <div class="card hidden" id="cardDead">
+    <div class="rule"></div>
+    <h1 id="finalScore">0</h1>
+    <p id="verdict">Clipped a bar.</p>
+    <p class="hint pulse">Tap to run it again</p>
+  </div>
+
+  <p class="sr">Score is announced at the end of each run.</p>
+</div>
+
+<script>
+(function(){
+  const C = document.getElementById('c');
+  const X = C.getContext('2d');
+  const stage = document.getElementById('stage');
+  const elBest = document.getElementById('best');
+  const cardReady = document.getElementById('cardReady');
+  const cardDead = document.getElementById('cardDead');
+  const elFinal = document.getElementById('finalScore');
+  const elVerdict = document.getElementById('verdict');
+
+  const CH = '#F2EFE4', INK = '#0B1440', SIG = '#FF4D8D', SOL = '#FFC93C', DEEP = '#152C96';
+  const REDUCED = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const TOP = -Math.PI / 2;          // the player is pinned here; the world spins past
+  const BAR_W = 14, PLAYER_R = 9;
+
+  let W = 0, H = 0, cx = 0, cy = 0, ringR = [0, 0];
+
+  function resize(){
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = stage.clientWidth; H = stage.clientHeight;
+    C.width = W * dpr; C.height = H * dpr;
+    X.setTransform(dpr, 0, 0, dpr, 0, 0);
+    cx = W / 2; cy = H / 2;
+    const R = Math.min(W, H) * 0.5;
+    ringR = [R * 0.50, R * 0.74];
+    if (G) G.r = ringR[G.ring];
+  }
+
+  const G = {
+    state: 'ready', dist: 0, speed: 1.5, ring: 0, r: 0, tween: 1,
+    score: 0, best: 0, bars: [], pips: [], parts: [], trail: [],
+    nextSpawn: 2.6, shake: 0, deadT: 0
+  };
+
+  function reset(){
+    G.state = 'ready'; G.dist = 0; G.speed = 1.5; G.ring = 0; G.r = ringR[0];
+    G.tween = 1; G.score = 0; G.bars = []; G.pips = []; G.parts = []; G.trail = [];
+    G.nextSpawn = 2.6; G.shake = 0; G.deadT = 0;
+    cardDead.classList.add('hidden'); cardReady.classList.remove('hidden');
+  }
+
+  function start(){
+    G.state = 'playing';
+    cardReady.classList.add('hidden'); cardDead.classList.add('hidden');
+  }
+
+  function tap(){
+    if (G.state === 'ready') start();
+    else if (G.state === 'playing'){ G.ring = 1 - G.ring; G.tween = 0; }
+    else if (G.state === 'dead' && G.deadT > 0.45) reset();
+  }
+
+  // ---- spawning -------------------------------------------------------
+  function gapFor(score){ return Math.max(0.82, 1.45 - score * 0.006) + Math.random() * 0.22; }
+
+  function topUp(){
+    while (G.nextSpawn < G.dist + 3.4){
+      const w = G.nextSpawn;
+      const ring = Math.random() < 0.5 ? 0 : 1;
+      G.bars.push({ w, ring, hw: 0.20, passed: false });
+      if (Math.random() < 0.55) G.pips.push({ w: w + 0.05, ring: 1 - ring, got: false });
+      G.nextSpawn = w + gapFor(G.score);
+    }
+  }
+
+  function burst(x, y, col, n){
+    for (let i = 0; i < n; i++){
+      const a = Math.random() * Math.PI * 2, s = 60 + Math.random() * 220;
+      G.parts.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: 1, col });
+    }
+  }
+
+  function playerPos(){ return { x: cx + Math.cos(TOP) * G.r, y: cy + Math.sin(TOP) * G.r }; }
+
+  function die(){
+    const p = playerPos();
+    G.state = 'dead'; G.deadT = 0; G.shake = REDUCED ? 0 : 1;
+    burst(p.x, p.y, SIG, 26);
+    if (G.score > G.best){ G.best = G.score; elBest.textContent = G.best; saveBest(); }
+    elFinal.textContent = G.score;
+    elVerdict.textContent = G.score === 0 ? 'Straight into a bar.'
+      : G.score < 15 ? 'Clipped a bar.'
+      : G.score < 40 ? 'Solid run. Switch earlier.'
+      : 'Excellent orbit control.';
+    cardDead.classList.remove('hidden');
+  }
+
+  // ---- update ---------------------------------------------------------
+  function update(dt){
+    G.shake = Math.max(0, G.shake - dt * 3.2);
+    for (let i = G.parts.length - 1; i >= 0; i--){
+      const p = G.parts[i];
+      p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= 0.94; p.vy *= 0.94;
+      p.life -= dt * 1.5;
+      if (p.life <= 0) G.parts.splice(i, 1);
+    }
+    if (G.state === 'dead'){ G.deadT += dt; return; }
+
+    G.tween = Math.min(1, G.tween + dt * 8);
+    const e = 1 - Math.pow(1 - G.tween, 3);
+    const from = ringR[1 - G.ring], to = ringR[G.ring];
+    G.r = G.tween >= 1 ? to : from + (to - from) * e;
+
+    if (G.state !== 'playing') return;
+
+    G.speed = 1.5 + Math.min(1.75, G.score * 0.012);
+    G.dist += G.speed * dt;
+    topUp();
+
+    const p = playerPos();
+    G.trail.push(p);
+    if (G.trail.length > 16) G.trail.shift();
+
+    const pAng = PLAYER_R / G.r;
+
+    for (let i = G.bars.length - 1; i >= 0; i--){
+      const b = G.bars[i];
+      if (b.w < G.dist - 0.7){ G.bars.splice(i, 1); continue; }
+      const near = Math.abs(b.w - G.dist) < b.hw + pAng;
+      if (near && Math.abs(G.r - ringR[b.ring]) < BAR_W / 2 + PLAYER_R + 2){ die(); return; }
+      if (!b.passed && G.dist > b.w + b.hw){ b.passed = true; G.score += 1; }
+    }
+
+    for (let i = G.pips.length - 1; i >= 0; i--){
+      const q = G.pips[i];
+      if (q.w < G.dist - 0.7){ G.pips.splice(i, 1); continue; }
+      if (!q.got && Math.abs(q.w - G.dist) < 0.12 + pAng && Math.abs(G.r - ringR[q.ring]) < 22){
+        q.got = true; G.score += 3;
+        const a = TOP, x = cx + Math.cos(a) * ringR[q.ring], y = cy + Math.sin(a) * ringR[q.ring];
+        burst(x, y, SOL, 7);
+        G.pips.splice(i, 1);
+      }
+    }
+  }
+
+  // ---- draw -----------------------------------------------------------
+  function angleOf(w){ return TOP + (w - G.dist); }
+
+  function draw(){
+    X.save();
+    if (G.shake > 0){
+      const s = G.shake * 9;
+      X.translate((Math.random() - .5) * s, (Math.random() - .5) * s);
+    }
+    X.fillStyle = '#1F3AC4';
+    X.fillRect(-20, -20, W + 40, H + 40);
+
+    // rings
+    X.lineWidth = 2;
+    for (let i = 0; i < 2; i++){
+      X.strokeStyle = DEEP;
+      X.beginPath(); X.arc(cx, cy, ringR[i], 0, Math.PI * 2); X.stroke();
+      X.strokeStyle = 'rgba(242,239,228,.22)';
+      X.beginPath(); X.arc(cx, cy, ringR[i], 0, Math.PI * 2); X.stroke();
+    }
+
+    // score, centred inside the orbit
+    X.fillStyle = CH;
+    X.textAlign = 'center'; X.textBaseline = 'middle';
+    X.globalAlpha = G.state === 'playing' ? 1 : 0.35;
+    X.font = '600 ' + Math.round(Math.min(W, H) * 0.13) + 'px "IBM Plex Mono",monospace';
+    X.fillText(String(G.score), cx, cy - 4);
+    X.globalAlpha = 1;
+
+    // bars
+    X.lineCap = 'round';
+    X.lineWidth = BAR_W;
+    for (const b of G.bars){
+      const a = angleOf(b.w);
+      if (a < TOP - 0.9 || a > TOP + 4.2) continue;
+      X.strokeStyle = INK;
+      X.beginPath(); X.arc(cx, cy, ringR[b.ring], a - b.hw, a + b.hw); X.stroke();
+    }
+
+    // pips
+    for (const q of G.pips){
+      const a = angleOf(q.w);
+      if (a < TOP - 0.9 || a > TOP + 4.2) continue;
+      const x = cx + Math.cos(a) * ringR[q.ring], y = cy + Math.sin(a) * ringR[q.ring];
+      X.fillStyle = SOL;
+      X.beginPath(); X.arc(x, y, 5.5, 0, Math.PI * 2); X.fill();
+    }
+
+    // trail
+    if (G.trail.length > 1){
+      X.lineCap = 'round';
+      for (let i = 1; i < G.trail.length; i++){
+        const a = G.trail[i - 1], b = G.trail[i];
+        X.globalAlpha = (i / G.trail.length) * 0.4;
+        X.strokeStyle = SIG; X.lineWidth = 6 * (i / G.trail.length);
+        X.beginPath(); X.moveTo(a.x, a.y); X.lineTo(b.x, b.y); X.stroke();
+      }
+      X.globalAlpha = 1;
+    }
+
+    // particles
+    for (const p of G.parts){
+      X.globalAlpha = Math.max(0, p.life);
+      X.fillStyle = p.col;
+      X.beginPath(); X.arc(p.x, p.y, 3.4 * p.life + 0.6, 0, Math.PI * 2); X.fill();
+    }
+    X.globalAlpha = 1;
+
+    // player
+    if (G.state !== 'dead'){
+      const p = playerPos();
+      X.fillStyle = SIG;
+      X.beginPath(); X.arc(p.x, p.y, PLAYER_R, 0, Math.PI * 2); X.fill();
+      X.fillStyle = CH;
+      X.beginPath(); X.arc(p.x, p.y, 3.2, 0, Math.PI * 2); X.fill();
+    }
+
+    X.restore();
+  }
+
+  // ---- loop -----------------------------------------------------------
+  let last = performance.now();
+  function frame(now){
+    const dt = Math.min(0.033, (now - last) / 1000);
+    last = now;
+    update(dt); draw();
+    requestAnimationFrame(frame);
+  }
+
+  // ---- best score persistence ----------------------------------------
+  async function loadBest(){
+    try {
+      const r = await window.storage.get('switchback:best');
+      if (r && r.value){ G.best = parseInt(r.value, 10) || 0; elBest.textContent = G.best; }
+    } catch (e){ /* no saved score yet */ }
+  }
+  async function saveBest(){
+    try { await window.storage.set('switchback:best', String(G.best)); } catch (e){ /* keep it in memory */ }
+  }
+
+  // ---- input ----------------------------------------------------------
+  stage.addEventListener('pointerdown', function(e){ e.preventDefault(); tap(); });
+  window.addEventListener('keydown', function(e){
+    if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'Enter'){ e.preventDefault(); tap(); }
+  });
+  window.addEventListener('resize', resize);
+
+  resize(); reset(); loadBest(); stage.focus();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
